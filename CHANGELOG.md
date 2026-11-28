@@ -1,3 +1,19 @@
+# 1.2.3
+
+- Replace the built-in Hey Tater package with the newly trained child/teen/adult
+  model bundle: MicroWakeWord, openWakeWord, NanoWakeWord CNN/GRU and the matching
+  boundary model. Include calibrated thresholds and matching hashes in both the
+  native package and legacy wake-word resources.
+- Negotiate version 3 wake-audio streaming with compatible Tater/Home Assistant
+  controllers. Send the STT verification range first from one immutable recording;
+  drain optional wake/close-miss training audio only while idle.
+- Bound queued recordings, metadata, transfer size and lifetime. Cancel stale work
+  across reconnections, prioritize verifier traffic and preserve legacy packet
+  fallback when streaming is unavailable.
+- Keep original wake timestamps and confidence through dual-detector agreement,
+  and report close-miss candidates from the ONNX lane for optional collection.
+- Add shared stream framing, ordering, bounds and compatibility regression tests.
+
 # 1.2.2
 
 - Publish a maintenance runtime release for the ThirdReality firmware update.

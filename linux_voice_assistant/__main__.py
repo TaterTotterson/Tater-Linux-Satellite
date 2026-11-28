@@ -724,8 +724,6 @@ def process_audio(
                     continue
 
                 tater_features = getattr(state.satellite, "_tater_features", None)
-                if tater_features is not None and not state.muted:
-                    tater_features.submit_wake_audio(audio_chunk)
 
                 # WAKE WORD
                 if (not wake_words_initialized) or state.wake_words_changed:
@@ -815,6 +813,8 @@ def process_audio(
                     # Both channels travel in one message: data=ch0 (enhanced), data2=ch1 (raw reference)
                     audio_chunk_2 = channel_chunks[1] if n_channels >= 2 else None
                     state.satellite.handle_audio(audio_chunk, audio_chunk_2)
+                    if tater_features is not None and not state.muted:
+                        tater_features.submit_wake_audio(audio_chunk)
 
                     assert micro_features is not None
                     micro_inputs.clear()
@@ -827,6 +827,7 @@ def process_audio(
 
                     for wake_word_index, wake_word in enumerate(wake_words):
                         activated = False
+                        wake_score = 0.0
 
                         # Set dynamic threshold depending on wake word index
                         if wake_word_index == 0:
@@ -850,15 +851,24 @@ def process_audio(
                                 if wake_word.process_streaming(micro_input):
                                     wake_word.debug_probabilities = True
                                     activated = True
+                                probabilities = getattr(wake_word, "_probabilities", ())
+                                if probabilities:
+                                    wake_score = max(wake_score, sum(probabilities) / len(probabilities))
+                            if tater_features is not None and wake_word is not state.stop_word and not activated:
+                                probabilities = getattr(wake_word, "_probabilities", ())
+                                if probabilities:
+                                    tater_features.client.close_miss(wake_word, sum(probabilities) / len(probabilities), time.monotonic())
                         elif isinstance(wake_word, OpenWakeWord):
                             for oww_input in oww_inputs:
                                 for prob in wake_word.process_streaming(oww_input):
+                                    if tater_features is not None and prob <= threshold:
+                                        tater_features.client.close_miss(wake_word, float(prob), time.monotonic())
                                     if prob > threshold:
                                         _LOGGER.debug("Wake word '%s' activated (probability %.3f exceeded threshold %.3f)", wake_word.wake_word, prob, threshold)  # type: ignore[attr-defined]
                                         activated = True
 
                         if tater_features is not None and isinstance(wake_word, MicroWakeWord) and wake_word is not state.stop_word:
-                            activated = tater_features.resolve_wake_detection(activated)
+                            activated = tater_features.resolve_wake_detection(activated, wake_score)
                         if activated and not state.muted:
                             # Check refractory
                             now = time.monotonic()

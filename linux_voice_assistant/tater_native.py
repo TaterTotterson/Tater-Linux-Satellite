@@ -41,6 +41,7 @@ from .peripheral_api import LVAEvent
 from .satellite_identity import identity_text as _identity_text
 from .satellite_identity import save_identity as _save_identity
 from .sendspin import SendspinPlayer
+from .wake_audio_stream import CAPTURE_CLOSE, CAPTURE_WAKE, ENFORCE, VERIFY, Recording, Stream
 from .wake_boundary import WakeAudioBuffer, WakeBoundaryModel
 
 _LOGGER = logging.getLogger(__name__)
@@ -106,7 +107,7 @@ def _bounded_int(value: Any, default: int, *, minimum: int, maximum: int) -> int
     return max(minimum, min(maximum, number))
 
 
-def build_wake_verifier_packet(pcm: bytes, *, request_id: int, enforce: bool) -> bytes:
+def build_wake_verifier_packet(pcm: bytes | memoryview, *, request_id: int, enforce: bool) -> bytes:
     """Build the binary STT wake-verification packet used by Tater Native."""
     audio = bytes(pcm or b"")
     if len(audio) % 2:
@@ -234,6 +235,8 @@ class TaterNativeClient:
             "audio_session_version": 1,
             "settings": True,
             "wake_verifier": True,
+            "wake_audio_streaming_version": 3,
+            "wake_audio_capture": True,
             "ble_advertisements": True,
             "ble_advertisements_version": 1,
         }
@@ -248,6 +251,7 @@ class TaterNativeClient:
         self._websocket: Any = None
         self._connected = False
         self._outgoing: asyncio.Queue[str | bytes] = asyncio.Queue(maxsize=OUTGOING_QUEUE_MAX)
+        self._writer_ready = asyncio.Event()
         self._started_monotonic = time.monotonic()
         self._audio_drops = 0
         self.uses_shared_features = True
@@ -267,6 +271,15 @@ class TaterNativeClient:
         self._audio_preroll: deque[str | bytes] = deque(maxlen=256)
         self._wake_audio: deque[bytes] = deque()
         self._wake_audio_bytes = 0
+        self._wake_audio_times: deque[float] = deque()
+        self._wake_streams: list[Stream] = []
+        self._wake_stream_version = 0
+        self._wake_connection_generation = 0
+        self._wake_background_next = 0.0
+        self._wake_idle_since = time.monotonic()
+        self._close_miss: tuple[float, Any, Recording] | None = None
+        self._close_miss_timer: asyncio.TimerHandle | None = None
+        self._last_close_miss = 0.0
         self._wake_audio_lock = threading.Lock()
         self._wake_verifier_generation = 0
         self._wake_verifier_requests: dict[int, bool] = {}
@@ -404,6 +417,7 @@ class TaterNativeClient:
             self._wake_capture.clear()
             with self._wake_audio_lock:
                 self._wake_audio.clear()
+                self._wake_audio_times.clear()
                 self._wake_audio_bytes = 0
             return
         capturing = self._wake_capture.feed(audio_chunk)
@@ -411,15 +425,17 @@ class TaterNativeClient:
         usable = len(frame) - (len(frame) % 2)
         if usable:
             frame = frame[:usable]
-            maximum = (WAKE_VERIFIER_SAMPLE_RATE * WAKE_VERIFIER_MAX_WINDOW_MS * 2) // 1000
+            maximum = WAKE_VERIFIER_SAMPLE_RATE * 6 * 2  # original event survives asynchronous dual agreement
             with self._wake_audio_lock:
                 self._wake_audio.append(frame)
+                self._wake_audio_times.append(time.monotonic())
                 self._wake_audio_bytes += len(frame)
                 while self._wake_audio_bytes > maximum and self._wake_audio:
                     excess = self._wake_audio_bytes - maximum
                     oldest = self._wake_audio[0]
                     if len(oldest) <= excess:
                         self._wake_audio.popleft()
+                        self._wake_audio_times.popleft()
                         self._wake_audio_bytes -= len(oldest)
                     else:
                         trim = excess + (excess % 2)
@@ -437,6 +453,107 @@ class TaterNativeClient:
             audio = b"".join(self._wake_audio)
         return audio[-requested_bytes:]
 
+    def _wake_recording(self, window_ms: int, detected_at: float = 0.0) -> Recording:
+        connection_generation = self._wake_connection_generation
+        # Freeze before call_soon_threadsafe, boundary inference, or agreement.
+        # Frame times belong to capture, never the inference completion clock.
+        settings = dict(getattr(self.state, "native_settings", {}) or {})
+        remaining = (3000 if _truthy(settings.get("capture_wake_audio")) or _truthy(settings.get("capture_close_misses")) else window_ms) * 32
+        selected: deque[bytes | memoryview] = deque()
+        with self._wake_audio_lock:
+            for frame, at in zip(reversed(self._wake_audio), reversed(self._wake_audio_times)):
+                if detected_at and at > detected_at:
+                    continue
+                count = min(remaining, len(frame))
+                selected.appendleft(memoryview(frame)[-count:])
+                remaining -= count
+                if remaining == 0:
+                    break
+            pcm = b"".join(selected)
+        count = min(len(pcm) // 2, window_ms * 16)
+        return Recording(pcm, len(pcm) // 2 - count, count, connection_generation, float(getattr(self.features, "wake_detected_score", 0.0)))
+
+    def _stream_enabled(self) -> bool:
+        return self._wake_stream_version == 3
+
+    def _queue_recording(self, recording: Recording, request_id: int, flags: int, wake_word: Any, score: float | None = None) -> bool:
+        if not self._connected or recording.connection_generation != self._wake_connection_generation or not self._stream_enabled() or len(recording.pcm) < 16000:
+            return False
+        self._wake_streams[:] = [job for job in self._wake_streams if not job.done]
+        if len(self._wake_streams) >= 2:
+            if not flags & VERIFY:
+                return False
+            optional = next((job for job in self._wake_streams if not job.urgent), None)
+            if optional is None:
+                return False
+            # Expiry sends CANCEL through the writer; do not strand an assembly.
+            optional.created = 0.0
+            return False  # verifier uses the legacy packet while cancellation drains
+        settings = dict(getattr(self.state, "native_settings", {}) or {})
+        phrase = str(getattr(wake_word, "wake_word", wake_word) or "")[:128]
+        threshold = float(settings.get("wake_threshold", 0.7))
+        if score is None:
+            score = recording.score
+        metadata = {
+            "source_device": self.device_name[:128],
+            "wake_word": phrase,
+            "max_probability": score,
+            "average_probability": score,
+            "probability_cutoff": threshold,
+            "peak_probability_cutoff": threshold,
+            "active_windows": 1,
+            "min_active_windows": 1,
+            "detection_profile": "linux_wake",
+        }
+        try:
+            stream = Stream(recording, request_id, flags, metadata)
+        except (ValueError, TypeError, OverflowError):
+            _LOGGER.warning("Wake capture metadata could not be encoded; preserving legacy STT")
+            return False
+        self._wake_streams.append(stream)
+        self._writer_ready.set()
+        return True
+
+    def close_miss(self, wake_word: Any, score: float, detected_at: float = 0.0) -> None:
+        settings = dict(getattr(self.state, "native_settings", {}) or {})
+        if not self._connected or not self._stream_enabled() or not _truthy(settings.get("capture_close_misses")) or bool(getattr(self.state, "muted", False)):
+            return
+        threshold = float(settings.get("wake_threshold", 0.7))
+        if not max(0.25, threshold * 0.6) <= score < threshold:
+            return
+        if bool(getattr(self.satellite, "_pipeline_active", False)) or time.monotonic() - self._last_close_miss < 10:
+            return
+        pending = self._close_miss
+        if pending and score <= pending[0]:
+            return
+        recording = self._wake_recording(1000, detected_at)
+        loop = self._loop
+        if loop and not loop.is_closed():
+            loop.call_soon_threadsafe(self._queue_close_miss, wake_word, score, recording)
+
+    def _queue_close_miss(self, wake_word: Any, score: float, recording: Recording) -> None:
+        if self._close_miss is None or score > self._close_miss[0]:
+            self._close_miss = (score, wake_word, recording)
+        if self._close_miss_timer is None:
+            loop = self._loop
+            if loop is not None:
+                self._close_miss_timer = loop.call_later(0.9, self._flush_close_miss)
+
+    def _cancel_close_miss(self) -> None:
+        if self._close_miss_timer is not None:
+            self._close_miss_timer.cancel()
+        self._close_miss_timer = None
+        self._close_miss = None
+
+    def _flush_close_miss(self) -> None:
+        candidate = self._close_miss
+        self._cancel_close_miss()
+        settings = dict(getattr(self.state, "native_settings", {}) or {})
+        if candidate and self._connected and _truthy(settings.get("capture_close_misses")) and not bool(getattr(self.state, "muted", False)):
+            score, word, recording = candidate
+            if self._queue_recording(recording, self._next_wake_verifier_id(), CAPTURE_CLOSE, word, score):
+                self._last_close_miss = time.monotonic()
+
     def wakeup(self, wake_word: Any) -> None:
         """Run Tater's second STT check before an enforced local wake."""
         if bool(getattr(self.state, "muted", False)):
@@ -446,10 +563,18 @@ class TaterNativeClient:
             return
         if self._connected:
             self._wake_capture.trigger()
-        mode, _window_ms, _timeout_ms = self._wake_verifier_config()
+        mode, window_ms, _timeout_ms = self._wake_verifier_config()
+        detected_at = getattr(self.features, "wake_detected_at", 0.0)
+        self.features.wake_detected_at = 0.0
+        recording = self._wake_recording(window_ms, detected_at)
+        self.features.wake_detected_score = 0.0
         if self.features._wake_verification_required():  # pylint: disable=protected-access
             mode = "enforce"
         loop = self._loop
+        if self._connected and loop is not None and not loop.is_closed():
+            loop.call_soon_threadsafe(self._cancel_close_miss)
+            if mode == "off":
+                loop.call_soon_threadsafe(self._queue_wake_collection, wake_word, recording)
         if mode == "off" or not self._connected or loop is None or loop.is_closed():
             if callable(self._original_wakeup):
                 self._start_local_wake(wake_word)
@@ -459,7 +584,7 @@ class TaterNativeClient:
                 _LOGGER.debug("Ignoring wake while STT wake verification is already pending")
                 return
             self._wake_verifier_gate.set()
-        loop.call_soon_threadsafe(self._queue_wake_verification, wake_word, mode)
+        loop.call_soon_threadsafe(self._queue_wake_verification, wake_word, mode, recording)
         if mode == "observe" and callable(self._original_wakeup):
             self._start_local_wake(wake_word)
 
@@ -477,16 +602,24 @@ class TaterNativeClient:
             self._wake_verifier_generation = 1
         return self._wake_verifier_generation
 
-    def _queue_wake_verification(self, wake_word: Any, mode: str) -> None:
+    def _queue_wake_collection(self, wake_word: Any, recording: Recording) -> None:
+        settings = dict(getattr(self.state, "native_settings", {}) or {})
+        if _truthy(settings.get("capture_wake_audio")):
+            self._queue_recording(recording, self._next_wake_verifier_id(), CAPTURE_WAKE, wake_word)
+
+    def _queue_wake_verification(self, wake_word: Any, mode: str, recording: Recording | None = None) -> None:
         enforce = mode == "enforce"
+        if recording is not None and recording.connection_generation != self._wake_connection_generation:
+            return  # callback belonged to a previous connection
         if not self._connected:
             self._wake_verifier_gate.clear()
             if enforce and callable(self._original_wakeup):
                 self._start_local_wake(wake_word)
             return
         _current_mode, window_ms, timeout_ms = self._wake_verifier_config()
-        pcm = self._wake_audio_snapshot(window_ms)
-        if not pcm:
+        recording = recording or self._wake_recording(window_ms)
+        pcm = recording.verification()
+        if len(pcm) < 16000:
             _LOGGER.warning("STT wake verification skipped because the capture ring is not ready")
             self._wake_verifier_gate.clear()
             if enforce and callable(self._original_wakeup):
@@ -494,7 +627,6 @@ class TaterNativeClient:
             return
 
         request_id = self._next_wake_verifier_id()
-        packet = build_wake_verifier_packet(pcm, request_id=request_id, enforce=enforce)
         while len(self._wake_verifier_requests) >= WAKE_VERIFIER_MAX_OUTSTANDING:
             self._wake_verifier_requests.pop(next(iter(self._wake_verifier_requests)))
         self._wake_verifier_requests[request_id] = enforce
@@ -503,7 +635,10 @@ class TaterNativeClient:
             self._wake_verifier_pending_id = request_id
             self._wake_verifier_pending_word = wake_word
 
-        if not self._queue_frame(packet):
+        settings = dict(getattr(self.state, "native_settings", {}) or {})
+        flags = VERIFY | (ENFORCE if enforce else 0) | (CAPTURE_WAKE if _truthy(settings.get("capture_wake_audio")) else 0)
+        streamed = self._queue_recording(recording, request_id, flags, wake_word)
+        if not streamed and not self._queue_frame(build_wake_verifier_packet(pcm, request_id=request_id, enforce=enforce)):
             self._complete_wake_verification(
                 request_id,
                 accepted=True,
@@ -744,6 +879,7 @@ class TaterNativeClient:
             return False
         try:
             self._outgoing.put_nowait(frame)
+            self._writer_ready.set()
             return True
         except asyncio.QueueFull:
             if isinstance(frame, bytes):
@@ -757,6 +893,7 @@ class TaterNativeClient:
             except asyncio.QueueEmpty:
                 pass
             self._outgoing.put_nowait(frame)
+            self._writer_ready.set()
             return True
 
     def _clear_outgoing(self) -> None:
@@ -801,6 +938,7 @@ class TaterNativeClient:
 
     async def _run_connection(self, websocket: Any) -> None:
         self._clear_outgoing()
+        self._wake_stream_version = 0
         await websocket.send(self._hello())
         first = await asyncio.wait_for(websocket.recv(), timeout=10.0)
         if not isinstance(first, str):
@@ -844,6 +982,7 @@ class TaterNativeClient:
             await self._bluetooth.close()
 
     def _mark_connected(self, ack_payload: dict[str, Any]) -> None:
+        self._wake_connection_generation += 1
         self._connected = True
         self.state.connected = True
         self.state.satellite = self.satellite
@@ -861,7 +1000,11 @@ class TaterNativeClient:
 
     def _mark_disconnected(self, error: Optional[BaseException]) -> None:
         was_connected = self._connected
+        self._wake_connection_generation += 1
         self._connected = False
+        self._wake_stream_version = 0
+        self._wake_streams.clear()
+        self._cancel_close_miss()
         self._voice_start_pending = False
         self._audio_preroll.clear()
         self._cancel_boundary()
@@ -899,9 +1042,54 @@ class TaterNativeClient:
             if isinstance(message_body, dict):
                 self._handle_message(message_body)
 
+    def _wake_training_idle(self) -> bool:
+        ota_task = getattr(self.features, "ota_task", None)
+        busy = (
+            bool(getattr(self.state, "muted", False))
+            or bool(getattr(self.satellite, "_pipeline_active", False))
+            or bool(getattr(self.satellite, "_is_streaming_audio", False))
+            or bool(self._media_session_id)
+            or bool(getattr(self.satellite, "_timer_finished", False))
+            or any(getattr(self.features, key, False) for key in ("wake_model_downloading", "oww_model_downloading", "wake_sound_downloading"))
+            or (ota_task is not None and not ota_task.done())
+            or any(bool(getattr(getattr(self.state, name, None), "is_playing", False)) for name in ("tts_player", "music_player"))
+            or bool(self.sendspin.status().get("playing"))
+        )
+        if busy:
+            self._wake_idle_since = time.monotonic()
+        return not busy and time.monotonic() - self._wake_idle_since >= 2
+
     async def _writer(self, websocket: Any) -> None:
         while True:
-            frame = await self._outgoing.get()
+            idle = self._wake_training_idle()
+            try:
+                frame = self._outgoing.get_nowait()
+            except asyncio.QueueEmpty:
+                self._wake_streams[:] = [job for job in self._wake_streams if not job.done]
+                jobs = sorted(self._wake_streams, key=lambda job: not job.urgent)
+                wake_frame = None
+                for job in jobs:
+                    urgent = job.urgent
+                    if not urgent and time.monotonic() < self._wake_background_next:
+                        continue
+                    wake_frame = job.frame(idle)
+                    if wake_frame is not None:
+                        if not urgent:
+                            self._wake_background_next = time.monotonic() + 0.01
+                        break
+                if wake_frame is not None:
+                    await websocket.send(wake_frame)
+                    await asyncio.sleep(0)  # reader/live voice always get a turn between chunks
+                    continue
+                self._writer_ready.clear()
+                try:
+                    if self._wake_streams:
+                        await asyncio.wait_for(self._writer_ready.wait(), timeout=0.02)
+                    else:
+                        await self._writer_ready.wait()
+                except asyncio.TimeoutError:
+                    pass
+                continue
             try:
                 await websocket.send(frame)
             finally:
@@ -929,6 +1117,7 @@ class TaterNativeClient:
             }
             status_payload.update(self.features.status())
             status_payload.update(self._native_timers.status())
+            status_payload["wake_engine"]["capture"] = {"streaming_version": self._wake_stream_version, "relay_pending": len(self._wake_streams), "close_miss_pending": self._close_miss is not None}
             status_payload["wake_engine"]["boundary"] = dict(self._boundary_model.last_status)
             status_payload["bluetooth"] = self._bluetooth.status()
             status_payload["sendspin"] = self.sendspin.status()
@@ -969,6 +1158,8 @@ class TaterNativeClient:
             return
 
         if message_type == "settings":
+            if "wake_audio_streaming" in payload or "wake_audio_streaming_version" in payload:
+                self._wake_stream_version = 3 if _truthy(payload.get("wake_audio_streaming")) and payload.get("wake_audio_streaming_version") == 3 else 0
             from .live_settings import apply_live_settings
 
             try:
@@ -1300,6 +1491,7 @@ class TaterNativeClient:
 
     async def close(self) -> None:
         self._cancel_boundary()
+        self._cancel_close_miss()
         await self.features.close()
         await self.sendspin.close()
         await asyncio.to_thread(self._boundary_model.close)

@@ -175,8 +175,9 @@ class OWWWorker:
         self.patience = max(1, min(20, int(patience)))
         self._engine = (_NativeEngine if _BRIDGE_PATH.is_file() and _RUNTIME_PATH.is_file() else _PythonEngine)(classifier_path)
         self.runtime_version = self._engine.version
-        self._audio: queue.Queue[bytes | None] = queue.Queue(maxsize=2)
+        self._audio: queue.Queue[tuple[float, bytes] | None] = queue.Queue(maxsize=2)
         self._events: queue.SimpleQueue[tuple[float, float]] = queue.SimpleQueue()
+        self._score_event: tuple[float, float] | None = None
         self._stop = threading.Event()
         self._reset_requested = threading.Event()
         self._lock = threading.Lock()
@@ -196,10 +197,11 @@ class OWWWorker:
     def submit(self, pcm: bytes) -> None:
         if self._stop.is_set() or not pcm:
             return
+        captured_at = time.monotonic()
         with self._lock:
             self._submitted += 1
         try:
-            self._audio.put_nowait(bytes(pcm))
+            self._audio.put_nowait((captured_at, bytes(pcm)))
         except queue.Full:
             try:
                 self._audio.get_nowait()
@@ -209,10 +211,16 @@ class OWWWorker:
                 self._dropped += 1
             self._reset_requested.set()
             try:
-                self._audio.put_nowait(bytes(pcm))
+                self._audio.put_nowait((captured_at, bytes(pcm)))
             except queue.Full:
                 with self._lock:
                     self._dropped += 1
+
+    def pop_score(self) -> Optional[tuple[float, float]]:
+        with self._lock:
+            event = self._score_event
+            self._score_event = None
+            return event
 
     def pop_detection(self) -> Optional[tuple[float, float]]:
         latest: Optional[tuple[float, float]] = None
@@ -229,6 +237,7 @@ class OWWWorker:
             except queue.Empty:
                 break
         self._reset_requested.set()
+        self.pop_score()
         while self.pop_detection() is not None:
             pass
 
@@ -289,11 +298,12 @@ class OWWWorker:
         refractory_until = 0.0
         while not self._stop.is_set():
             try:
-                pcm = self._audio.get(timeout=0.25)
+                audio = self._audio.get(timeout=0.25)
             except queue.Empty:
                 continue
-            if pcm is None:
+            if audio is None:
                 break
+            captured_at, pcm = audio
             if self._reset_requested.is_set():
                 self._engine.reset()
                 self._reset_requested.clear()
@@ -309,10 +319,11 @@ class OWWWorker:
                 for score in scores:
                     with self._lock:
                         self._last_score = score
+                        self._score_event = (captured_at, score)
                     consecutive = consecutive + 1 if score >= self.threshold else 0
                     now = time.monotonic()
                     if consecutive >= self.patience and now >= refractory_until:
-                        self._events.put((now, score))
+                        self._events.put((captured_at, score))
                         with self._lock:
                             self._detections += 1
                         consecutive = 0

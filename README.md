@@ -174,3 +174,25 @@ Built on the Linux audio and wake-word foundation from
 [OHF-Voice/linux-voice-assistant](https://github.com/OHF-Voice/linux-voice-assistant).
 Licensed under [Apache 2.0](LICENSE.md). The Tater name and logo follow the
 [Tater Trademark Policy](TRADEMARKS.md).
+
+### Shared wake recordings
+
+Wake verification stays anchored to the original detector event, including
+when asynchronous model confirmation or the event loop delays dispatch.
+The optional boundary model still selects the command start independently.
+One immutable recording supplies both verification and optional trainer
+collection over the existing authenticated native WebSocket. Verification is
+sent first; trainer chunks wait for two seconds without voice, music, alarms,
+model downloads or OTA and are paced between live traffic. Wake/close-miss
+collection and STT observe/enforce controls remain optional in Tater.
+
+This uses negotiated streaming version 3 (`TWA3`) because the verification
+range can sit inside a longer recording. Older controllers retain legacy
+`TWV1` verification. Trainer collection on Linux requires the new
+controller or bridge; no extra satellite HTTP connection is opened. The
+configured 500–2000 ms verification window is retained. Near misses retain
+the strongest event's original audio during a 900 ms confirmation period,
+cancel when a full wake occurs, and have a 10-second collection cooldown.
+Shared consumers such as ThirdReality and SAT1 inherit this implementation
+when their published source pins advance; their hardware adapters own OTA
+and audio-device details.

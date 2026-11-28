@@ -778,6 +778,9 @@ class TaterFeatureManager:
         self._oww_mww_candidate = 0.0
         self._oww_candidate = 0.0
         self._oww_agreements = 0
+        self.wake_detected_at = 0.0
+        self.wake_detected_score = 0.0
+        self._oww_mww_score = 0.0
         self.wake_sound_task: Optional[asyncio.Task[None]] = None
         self.wake_sound_generation = 0
         self.wake_sound_downloading = False
@@ -937,23 +940,33 @@ class TaterFeatureManager:
         if worker is not None:
             worker.submit(pcm)
 
-    def resolve_wake_detection(self, mww_detected: bool) -> bool:
+    def resolve_wake_detection(self, mww_detected: bool, mww_score: float = 0.0) -> bool:
         """Combine MWW with the selected ONNX wake lane without blocking capture."""
         mode = self._wake_detector_mode()
         now = time.monotonic()
         with self._oww_lock:
             worker = self._oww_worker
         oww_event = worker.pop_detection() if worker is not None else None
+        score_event = worker.pop_score() if worker is not None and hasattr(worker, "pop_score") else None
+        if isinstance(score_event, tuple) and len(score_event) == 2 and callable(getattr(self.client, "close_miss", None)):
+            self.client.close_miss(self._oww_model_name, float(score_event[1]), float(score_event[0]))
         if str(self.settings.get("wake_engine") or "micro_wake_word") in {"off", "button"}:
             return False
         if mode == "mww":
+            if mww_detected:
+                self.wake_detected_at = now
+                self.wake_detected_score = mww_score
             return bool(mww_detected)
         if mode in {"oww", "nww"}:
+            if oww_event is not None:
+                self.wake_detected_at = float(oww_event[0])
+                self.wake_detected_score = float(oww_event[1])
             return oww_event is not None
         if mode not in {"mww_oww", "mww_nww"}:
             return False
-        if mww_detected:
+        if mww_detected and (self._oww_mww_candidate == 0.0 or self._oww_mww_candidate < now - _OWW_AGREEMENT_SECONDS):
             self._oww_mww_candidate = now
+            self._oww_mww_score = mww_score
         if oww_event is not None:
             self._oww_candidate = float(oww_event[0])
         cutoff = now - _OWW_AGREEMENT_SECONDS
@@ -962,6 +975,8 @@ class TaterFeatureManager:
         if self._oww_candidate < cutoff:
             self._oww_candidate = 0.0
         if self._oww_mww_candidate > 0.0 and self._oww_candidate > 0.0 and abs(self._oww_mww_candidate - self._oww_candidate) <= _OWW_AGREEMENT_SECONDS:
+            self.wake_detected_at = min(self._oww_mww_candidate, self._oww_candidate)
+            self.wake_detected_score = self._oww_mww_score
             self._oww_mww_candidate = 0.0
             self._oww_candidate = 0.0
             self._oww_agreements += 1
