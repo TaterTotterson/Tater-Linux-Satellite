@@ -7,6 +7,12 @@
   <a href="https://taterassistant.com">taterassistant.com</a>
 </h3>
 
+<p align="center">
+  <a href="https://taterwakewords.com/">
+    <img alt="Tater Wake Words: browse or request a wake word" src="https://img.shields.io/badge/Tater%20Wake%20Words-Browse%20and%20Request-F28C28?style=for-the-badge&amp;logo=googlechrome&amp;logoColor=white" />
+  </a>
+</p>
+
 # Tater Linux Satellite
 
 Turn a Linux computer, Raspberry Pi, or robot such as Reachy Mini into a
