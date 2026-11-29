@@ -1040,6 +1040,19 @@ class TaterNativeClient:
                 _LOGGER.warning("Ignoring invalid JSON from Tater")
                 continue
             if isinstance(message_body, dict):
+                payload = message_body.get("payload")
+                if message_body.get("type") == "settings" and isinstance(payload, dict) and "ble_continuous_scan" in payload:
+                    try:
+                        await self._bluetooth.set_continuous(payload["ble_continuous_scan"])
+                    except Exception as exc:  # pylint: disable=broad-except
+                        self._submit_frame(
+                            _json_frame(
+                                "settings.changed",
+                                {"ok": False, "error": str(exc)},
+                                message_id=str(message_body.get("id") or ""),
+                            )
+                        )
+                        continue
                 self._handle_message(message_body)
 
     def _wake_training_idle(self) -> bool:

@@ -82,6 +82,72 @@ class DemandProxyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.backend.powers, [])
         self.assertEqual(self.backend.scans, [])
 
+    async def test_continuous_listening_survives_discovery_and_pauses_for_voice(self):
+        self.assertTrue(self.proxy.capabilities()["ble_continuous_scan"])
+        self.assertFalse(self.proxy.continuous)
+        await self.proxy.set_continuous(True)
+        await self.call("scan", duration_s=5)
+        self.proxy.until = time.monotonic() - 1
+        self.proxy._idle = time.monotonic() - 4
+        await asyncio.sleep(0.3)
+        self.assertTrue(self.proxy.scanning)
+        await self.call("stop_scan")
+        self.assertTrue(self.proxy.scanning)
+        self.busy = True
+        await asyncio.sleep(0.3)
+        self.assertFalse(self.proxy.scanning)
+        self.assertTrue(self.proxy.powered)
+        self.busy = False
+        await asyncio.sleep(0.3)
+        self.assertTrue(self.proxy.scanning)
+
+    async def test_disabling_continuous_preserves_links_and_discovery(self):
+        await self.proxy.set_continuous(True)
+        await self.call("scan", duration_s=5)
+        await self.proxy.set_continuous(False)
+        self.assertTrue(self.proxy.scanning)
+        await self.call("connect", addr="aa:bb:cc:dd:ee:ff")
+        await self.call("stop_scan")
+        self.proxy._idle = time.monotonic() - 4
+        await asyncio.sleep(0.3)
+        self.assertFalse(self.proxy.scanning)
+        self.assertEqual(self.backend.links, ["aa:bb:cc:dd:ee:ff"])
+        self.assertTrue(self.proxy.powered)
+
+    async def test_continuous_off_releases_idle_radio_and_close_resets_opt_in(self):
+        with self.assertRaises(ValueError):
+            await self.proxy.set_continuous("false")
+        self.assertEqual(self.backend.powers, [])
+        await self.proxy.set_continuous(True)
+        await self.proxy.set_continuous(False)
+        self.proxy._idle = time.monotonic() - 4
+        await asyncio.sleep(0.3)
+        self.assertFalse(self.proxy.powered)
+        await self.proxy.set_continuous(True)
+        await self.proxy.close()
+        self.assertFalse(self.proxy.continuous)
+        self.assertFalse(self.proxy.powered)
+
+    async def test_disconnect_during_continuous_start_cannot_restart_scanning(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def power(enabled):
+            if enabled:
+                entered.set()
+                await release.wait()
+
+        self.backend.power = power
+        start = asyncio.create_task(self.proxy.set_continuous(True))
+        await entered.wait()
+        close = asyncio.create_task(self.proxy.close())
+        await asyncio.sleep(0)
+        release.set()
+        with self.assertRaises(RuntimeError):
+            await start
+        await close
+        self.assertFalse(self.proxy.scanning)
+        self.assertFalse(self.proxy.continuous)
+
     async def test_discovery_expires_and_releases_radio(self):
         self.assertTrue((await self.call("scan", duration_s=5))["ok"])
         self.assertEqual(self.backend.powers, [True])

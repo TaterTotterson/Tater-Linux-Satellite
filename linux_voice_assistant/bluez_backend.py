@@ -130,7 +130,7 @@ class BlueZBackend:
             self.scanner = None
 
     def _advertisement(self, device, advertisement):
-        # Only a bounded, user-requested discovery session starts this scanner.
+        # The controller authorizes bounded discovery or continuous listening.
         self.send(
             "ble.advertisements",
             {

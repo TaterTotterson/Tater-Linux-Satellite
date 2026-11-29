@@ -156,6 +156,36 @@ class LiveSettingsTests(unittest.TestCase):
         self.assertEqual(applied["wake_verifier_timeout_ms"], 2000)
 
 
+class BluetoothSettingsTransportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reader_applies_bluetooth_before_acknowledging_and_reports_errors(self):
+        from linux_voice_assistant.tater_native import TaterNativeClient
+        from unittest.mock import AsyncMock
+
+        satellite = SimpleNamespace(
+            state=SimpleNamespace(output_only=False, name="sat1", friendly_name="SAT1", version="test"),
+            send_messages=lambda _messages: None,
+            set_tts_segment_grace_seconds=lambda _seconds: None,
+        )
+        client = TaterNativeClient(satellite, url="http://tater.local:8501")
+        submitted = []
+        client._submit_frame = submitted.append
+        client._bluetooth.set_continuous = AsyncMock(side_effect=[None, ValueError("invalid Bluetooth setting")])
+
+        async def frames():
+            for enabled in (True, "false"):
+                yield json.dumps({"type": "settings", "id": str(enabled), "payload": {"ble_continuous_scan": enabled}})
+
+        with patch("linux_voice_assistant.live_settings.apply_live_settings", return_value={"ble_continuous_scan": True}) as apply:
+            await client._reader(frames())
+        self.assertEqual(client._bluetooth.set_continuous.await_count, 2)
+        self.assertEqual(apply.call_count, 1)
+        messages = [json.loads(frame) for frame in submitted]
+        self.assertTrue(messages[0]["payload"]["ok"])
+        self.assertTrue(messages[0]["payload"]["settings"]["ble_continuous_scan"])
+        self.assertFalse(messages[1]["payload"]["ok"])
+        self.assertIn("invalid Bluetooth setting", messages[1]["payload"]["error"])
+
+
 class SettingsAcknowledgementTests(unittest.TestCase):
     def test_native_transport_acknowledges_applied_settings(self) -> None:
         from linux_voice_assistant.tater_native import TaterNativeClient

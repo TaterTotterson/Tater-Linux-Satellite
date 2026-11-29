@@ -1,3 +1,12 @@
+# 1.2.4
+
+- Restore opt-in continuous Bluetooth advertisement scanning, off by default,
+  with voice-activity pauses and preserved manual discovery/GATT connections.
+- Advertise continuous-scanning capability to updated Tater and Home Assistant
+  bridge controllers. Default to off on startup and controller disconnect; saved
+  bonds do not enable scanning. Room presence and movement tracking remain removed.
+- Correct source-archive package version metadata to match this release.
+
 # 1.2.3
 
 - Replace the built-in Hey Tater package with the newly trained child/teen/adult

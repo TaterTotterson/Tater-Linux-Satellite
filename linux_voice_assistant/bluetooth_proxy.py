@@ -1,4 +1,4 @@
-"""On-demand satellite GATT protocol, shared with Echo; no presence observer."""
+"""Satellite GATT and opt-in advertisement forwarding; no presence observer."""
 
 import asyncio
 import base64
@@ -28,6 +28,7 @@ class BluetoothProxy:
         self.tasks = set()
         self.locks = {}
         self.until = 0.0
+        self.continuous = False
         self.powered = False
         self.scanning = False
         self._poll = None
@@ -36,6 +37,7 @@ class BluetoothProxy:
         self._connection_lock = asyncio.Lock()
         self._idle = 0.0
         self._closing = False
+        self._generation = 0
 
     def capabilities(self):
         return {
@@ -47,17 +49,35 @@ class BluetoothProxy:
             "ble_advertisements_version": 1,
             "ble_on_demand": self.supported,
             "ble_on_demand_version": 1,
+            "ble_continuous_scan": self.supported,
+            "ble_continuous_scan_version": 1,
         }
 
     def status(self):
-        return {"supported": self.supported, "enabled": self.powered, "scanning": self.scanning, "connections": len(self.backend.connected()) if self.backend else 0}
+        return {"supported": self.supported, "enabled": self.powered, "scanning": self.scanning, "continuous": self.continuous, "connections": len(self.backend.connected()) if self.backend else 0}
 
     def _event(self, body):
         self.send("ble.gatt.event", body)
 
     def slots(self):
         addresses = self.backend.connected() if self.backend else []
-        return {"t": "slots", "free": max(0, MAX_LINKS - len(addresses)), "limit": MAX_LINKS, "addrs": addresses, "enabled": self.powered, "scanning": self.scanning}
+        return {"t": "slots", "free": max(0, MAX_LINKS - len(addresses)), "limit": MAX_LINKS, "addrs": addresses, "enabled": self.powered, "scanning": self.scanning, "continuous": self.continuous}
+
+    async def set_continuous(self, enabled):
+        if not isinstance(enabled, bool):
+            raise ValueError("Continuous Bluetooth scanning must be a boolean")
+        generation = self._generation
+        async with self._control_lock:
+            if self._closing:
+                raise RuntimeError("Bluetooth proxy is closing")
+            if enabled:
+                await self._ensure()
+            async with self._power_lock:
+                if self._closing or generation != self._generation:
+                    raise RuntimeError("Bluetooth controller disconnected")
+                self.continuous = enabled
+                if self.powered:
+                    await self._set_scan((enabled or time.monotonic() < self.until) and not self.should_pause())
 
     def handle_message(self, body):
         if body.get("type") != "ble.gatt":
@@ -107,9 +127,9 @@ class BluetoothProxy:
         while self.powered:
             try:
                 async with self._power_lock:
-                    desired = time.monotonic() < self.until and not self.should_pause()
+                    desired = (self.continuous or time.monotonic() < self.until) and not self.should_pause()
                     await self._set_scan(desired)
-                    if desired or time.monotonic() < self.until or self.tasks or self.backend.connected():
+                    if self.continuous or time.monotonic() < self.until or self.tasks or self.backend.connected():
                         self._idle = 0.0
                     elif not self._idle:
                         self._idle = time.monotonic()
@@ -149,7 +169,7 @@ class BluetoothProxy:
                         async with self._power_lock:
                             self.until = 0
                             if self.powered:
-                                await self._set_scan(False)
+                                await self._set_scan(self.continuous and not self.should_pause())
             else:
                 addr = normalize_address(payload.get("addr"))
                 if action not in {"connect", "disconnect", "pair", "forget", "services", "read", "write"}:
@@ -212,7 +232,9 @@ class BluetoothProxy:
 
     async def close(self):
         self._closing = True
+        self._generation += 1
         self.until = 0
+        self.continuous = False
         for task in tuple(self.tasks):
             task.cancel()
         await asyncio.gather(*tuple(self.tasks), return_exceptions=True)

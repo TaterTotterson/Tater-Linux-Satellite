@@ -29,11 +29,19 @@ It provides Home Assistant and Mini-Tater modes for your satellites.
 | Music and audio | Sendspin playback and stereo channel routing, speech ducking, announcement overlays, and audio scenes with looping backgrounds, fades, and recovery from stalled playback. |
 | Timers | Local countdowns, alarms, cancel and snooze controls, and stop-word dismissal. Countdowns continue if the controller disconnects. |
 | Device settings | Pair with a code, then manage wake settings, volume, name, room, and supported peripherals from your controller. Name and room changes apply live. |
-| Bluetooth | On-demand discovery and a GATT proxy with secure PIN pairing. Bluetooth stays off when unused; active device connections keep it enabled. |
+| Bluetooth | On-demand discovery and a GATT proxy with secure PIN pairing. Bluetooth stays off when unused by default; opt-in continuous scanning receives sensor broadcasts, and active device connections keep it enabled. |
 
 This is also the shared runtime used by
 [Tater ThirdReality firmware](https://github.com/TaterTotterson/Tater-ThirdReality-Voice-Firmware).
 That project adds the S420's hardware, setup, and signed firmware updates.
+
+Continuous Bluetooth scanning is **off by default**. In Tater's global satellite
+settings or the Home Assistant bridge's Voice Defaults, enable **Continuous
+Bluetooth scanning** to receive ongoing BLE sensor broadcasts. Each capable
+satellite can choose **Use global setting**, **On**, or **Off**. Scanning pauses
+during voice activity. Turning it off preserves active GATT connections and
+manual discovery. This does not restore Tater room presence or movement tracking;
+HA integrations can consume the forwarded advertisements independently.
 
 ## What you need
 
